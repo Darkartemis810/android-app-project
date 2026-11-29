@@ -17,7 +17,7 @@ enum class Direction(val dx: Int, val dy: Int) {
 }
 
 enum class GameState {
-    IDLE, PLAYING, PAUSED, GAME_OVER
+    IDLE, COUNTDOWN, PLAYING, PAUSED, GAME_OVER
 }
 
 enum class ControlScheme(val label: String) {

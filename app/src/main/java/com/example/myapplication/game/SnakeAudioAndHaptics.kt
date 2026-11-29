@@ -2,12 +2,15 @@ package com.example.myapplication.game
 
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
+import android.media.SoundPool
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.exp
@@ -16,6 +19,7 @@ import kotlin.math.sin
 
 interface SoundFeedback {
     fun playTurn()
+    fun playCountdownTick(step: Int)
     fun playFoodPop(comboStep: Int)
     fun playPowerUp()
     fun playPortalWarp()
@@ -32,101 +36,125 @@ interface HapticFeedback {
     fun vibrateGameOver()
 }
 
-class SnakeAudioEngine : SoundFeedback {
+class SnakeAudioEngine(context: Context) : SoundFeedback {
     private val sampleRate = 22050
     private val executor = Executors.newSingleThreadExecutor()
+    private val cacheDir = File(context.cacheDir, "snake_sfx").apply { mkdirs() }
 
-    private val comboPops: List<AudioTrack?>
-    private val turnClick: AudioTrack?
-    private val powerUpChime: AudioTrack?
-    private val portalWarp: AudioTrack?
-    private val shieldBreak: AudioTrack?
-    private val gameOverThud: AudioTrack?
+    private val soundPool: SoundPool = SoundPool.Builder()
+        .setMaxStreams(6)
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+        )
+        .build()
 
     @Volatile
     private var released = false
 
+    private var comboPopIds = IntArray(6)
+    private var turnClickId = 0
+    private var countdownLowId = 0
+    private var countdownGoId = 0
+    private var powerUpId = 0
+    private var portalWarpId = 0
+    private var shieldBreakId = 0
+    private var gameOverId = 0
+
     init {
-        val popNotes = listOf(523.25, 587.33, 659.25, 783.99, 880.0, 1046.5)
-        comboPops = popNotes.map { freq -> buildStaticTrack(synthesizePop(freq, 58)) }
-        turnClick = buildStaticTrack(synthesizeClick())
-        powerUpChime = buildStaticTrack(synthesizeArpeggio(listOf(587.33, 783.99, 1046.5), 150))
-        portalWarp = buildStaticTrack(synthesizeSweep(360.0, 960.0, 110))
-        shieldBreak = buildStaticTrack(synthesizeSweep(620.0, 220.0, 130))
-        gameOverThud = buildStaticTrack(synthesizeSweep(240.0, 75.0, 210))
+        executor.execute {
+            if (released) return@execute
+            val popNotes = listOf(523.25, 587.33, 659.25, 783.99, 880.0, 1046.5)
+            comboPopIds = IntArray(popNotes.size) { idx ->
+                loadWav("pop_$idx.wav", synthesizePop(popNotes[idx], 58))
+            }
+            turnClickId = loadWav("turn.wav", synthesizeClick())
+            countdownLowId = loadWav("cd_low.wav", synthesizePop(440.0, 45))
+            countdownGoId = loadWav("cd_go.wav", synthesizePop(880.0, 75))
+            powerUpId = loadWav("powerup.wav", synthesizeArpeggio(listOf(587.33, 783.99, 1046.5), 150))
+            portalWarpId = loadWav("portal.wav", synthesizeSweep(360.0, 960.0, 110))
+            shieldBreakId = loadWav("shield.wav", synthesizeSweep(620.0, 220.0, 130))
+            gameOverId = loadWav("gameover.wav", synthesizeSweep(240.0, 75.0, 210))
+        }
     }
 
-    override fun playTurn() = replay(turnClick)
+    override fun playTurn() = play(turnClickId, 0.45f)
+
+    override fun playCountdownTick(step: Int) {
+        if (step <= 1) play(countdownGoId, 0.7f) else play(countdownLowId, 0.55f)
+    }
 
     override fun playFoodPop(comboStep: Int) {
-        val idx = (comboStep - 1).coerceIn(0, comboPops.lastIndex)
-        replay(comboPops[idx])
+        val idx = (comboStep - 1).coerceIn(0, comboPopIds.lastIndex)
+        play(comboPopIds[idx], 0.85f)
     }
 
-    override fun playPowerUp() = replay(powerUpChime)
+    override fun playPowerUp() = play(powerUpId, 0.9f)
 
-    override fun playPortalWarp() = replay(portalWarp)
+    override fun playPortalWarp() = play(portalWarpId, 0.8f)
 
-    override fun playShieldBreak() = replay(shieldBreak)
+    override fun playShieldBreak() = play(shieldBreakId, 0.9f)
 
-    override fun playGameOver() = replay(gameOverThud)
+    override fun playGameOver() = play(gameOverId, 0.95f)
 
     fun release() {
         released = true
         executor.execute {
-            val all = comboPops + listOf(turnClick, powerUpChime, portalWarp, shieldBreak, gameOverThud)
-            all.forEach { track ->
-                try {
-                    track?.stop()
-                    track?.release()
-                } catch (_: Exception) {
-                }
+            try {
+                soundPool.release()
+            } catch (_: Exception) {
             }
         }
         executor.shutdown()
     }
 
-    private fun replay(track: AudioTrack?) {
-        if (released || track == null) return
-        executor.execute {
-            if (released) return@execute
-            try {
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    track.pause()
-                    track.flush()
-                }
-                track.stop()
-                track.reloadStaticData()
-                track.play()
-            } catch (_: Exception) {
-            }
+    private fun play(soundId: Int, volume: Float) {
+        if (released || soundId == 0) return
+        try {
+            soundPool.play(soundId, volume, volume, 1, 0, 1.0f)
+        } catch (_: Exception) {
         }
     }
 
-    private fun buildStaticTrack(pcm: ShortArray): AudioTrack? {
+    private fun loadWav(fileName: String, pcm: ShortArray): Int {
+        if (released) return 0
         return try {
-            val bufferBytes = pcm.size * 2
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .setUsage(AudioAttributes.USAGE_GAME)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build()
-                )
-                .setBufferSizeInBytes(bufferBytes)
-                .setTransferMode(AudioTrack.MODE_STATIC)
-                .build()
-            track.write(pcm, 0, pcm.size)
-            track
+            val file = File(cacheDir, fileName)
+            writeWav(file, pcm)
+            soundPool.load(file.absolutePath, 1)
         } catch (_: Exception) {
-            null
+            0
+        }
+    }
+
+    private fun writeWav(file: File, pcm: ShortArray) {
+        val dataBytes = pcm.size * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(36 + dataBytes)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16) // Subchunk1Size (PCM)
+            putShort(1.toShort()) // AudioFormat (PCM = 1)
+            putShort(1.toShort()) // NumChannels (Mono = 1)
+            putInt(sampleRate)
+            putInt(sampleRate * 2) // ByteRate
+            putShort(2.toShort()) // BlockAlign
+            putShort(16.toShort()) // BitsPerSample
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataBytes)
+        }.array()
+
+        val pcmBytes = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (sample in pcm) {
+            pcmBytes.putShort(sample)
+        }
+
+        FileOutputStream(file).use { out ->
+            out.write(header)
+            out.write(pcmBytes.array())
         }
     }
 

@@ -1,6 +1,7 @@
 package com.example.myapplication.game
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -10,6 +11,7 @@ import androidx.compose.ui.unit.IntOffset
 import java.util.ArrayDeque
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -44,6 +46,10 @@ class SnakeEngine(
         private set
     var bestComboAllTime by mutableIntStateOf(storage.getBestCombo())
         private set
+    var gamesPlayed by mutableIntStateOf(storage.getGamesPlayed())
+        private set
+    var totalFoodEaten by mutableIntStateOf(storage.getTotalFoodEaten())
+        private set
     var isNewHighScore by mutableStateOf(false)
         private set
     var foodEaten by mutableIntStateOf(0)
@@ -57,6 +63,10 @@ class SnakeEngine(
     var activeEffectType by mutableStateOf<PowerUpType?>(null)
         private set
     var isBoosting by mutableStateOf(false)
+        private set
+    var countdownStep by mutableIntStateOf(3)
+        private set
+    var countdownFraction by mutableFloatStateOf(1f)
         private set
 
     // Frame-synced render trigger (read ONLY inside Canvas draw scope to avoid recomposition)
@@ -102,6 +112,9 @@ class SnakeEngine(
 
     private var accumulatorMs: Float = 0f
     private var boostTrailTimer: Float = 0f
+    private var countdownRemainingSec: Float = 0f
+    private val countdownDurationSec: Float = 1.05f
+    private var lastPlayedCountdownStep: Int = -1
 
     // Pre-allocated visual effect pools
     val particles = ArrayList<Particle>(128)
@@ -109,15 +122,15 @@ class SnakeEngine(
     val floatingTexts = ArrayList<FloatingText>(16)
 
     init {
-        resetBoard(toPlaying = false)
+        resetBoard(targetState = GameState.IDLE)
     }
 
     fun selectMode(mode: GameMode) {
         gameMode = mode
         storage.saveSelectedMode(mode)
         highScore = storage.getHighScore(mode)
-        if (gameState != GameState.PLAYING) {
-            resetBoard(toPlaying = false)
+        if (gameState != GameState.PLAYING && gameState != GameState.COUNTDOWN) {
+            resetBoard(targetState = GameState.IDLE)
         }
     }
 
@@ -130,11 +143,6 @@ class SnakeEngine(
     fun toggleControlScheme() {
         controlScheme = if (controlScheme == ControlScheme.SWIPE) ControlScheme.DPAD else ControlScheme.SWIPE
         storage.saveControlScheme(controlScheme)
-    }
-
-    fun setControlSchemeValue(scheme: ControlScheme) {
-        controlScheme = scheme
-        storage.saveControlScheme(scheme)
     }
 
     fun toggleSound() {
@@ -151,26 +159,58 @@ class SnakeEngine(
         isBoosting = active && gameState == GameState.PLAYING
     }
 
-    fun startOrResume() {
+    fun startOrResume(immediate: Boolean = false) {
         when (gameState) {
-            GameState.IDLE, GameState.GAME_OVER -> resetBoard(toPlaying = true)
-            GameState.PAUSED -> gameState = GameState.PLAYING
+            GameState.IDLE, GameState.GAME_OVER -> {
+                gamesPlayed = storage.incrementGamesPlayed()
+                resetBoard(targetState = if (immediate) GameState.PLAYING else GameState.COUNTDOWN)
+            }
+            GameState.PAUSED -> {
+                if (immediate) {
+                    gameState = GameState.PLAYING
+                } else {
+                    beginCountdown()
+                }
+            }
+            GameState.COUNTDOWN -> {
+                if (immediate) {
+                    finishCountdown()
+                }
+            }
             GameState.PLAYING -> Unit
         }
     }
 
     fun pauseGame() {
-        if (gameState == GameState.PLAYING) {
+        if (gameState == GameState.PLAYING || gameState == GameState.COUNTDOWN) {
             isBoosting = false
             gameState = GameState.PAUSED
         }
     }
 
-    fun restartGame() {
-        resetBoard(toPlaying = true)
+    fun restartGame(immediate: Boolean = false) {
+        gamesPlayed = storage.incrementGamesPlayed()
+        resetBoard(targetState = if (immediate) GameState.PLAYING else GameState.COUNTDOWN)
+    }
+
+    fun handleBackPress(): Boolean {
+        return when (gameState) {
+            GameState.PLAYING, GameState.COUNTDOWN -> {
+                pauseGame()
+                true
+            }
+            GameState.PAUSED, GameState.GAME_OVER -> {
+                resetBoard(targetState = GameState.IDLE)
+                true
+            }
+            GameState.IDLE -> false
+        }
     }
 
     fun queueDirection(newDir: Direction) {
+        if (gameState == GameState.COUNTDOWN) {
+            finishCountdown()
+        }
         if (gameState != GameState.PLAYING) return
         val referenceDir = if (inputQueue.isNotEmpty()) inputQueue.peekLast() else lastTickDirection
         if (newDir == referenceDir || newDir.isOpposite(referenceDir)) return
@@ -185,15 +225,32 @@ class SnakeEngine(
         val dt = (deltaNanos / 1_000_000_000f).coerceIn(0f, 0.05f)
         elapsedSec += dt
 
-        // Update particles, shockwaves, floating texts, screen shake even after game over for polish!
         updateVisualEffects(dt)
+
+        if (gameState == GameState.COUNTDOWN) {
+            countdownRemainingSec -= dt
+            if (countdownRemainingSec <= 0f) {
+                finishCountdown()
+            } else {
+                val stepDuration = countdownDurationSec / 3f
+                val step = ceil(countdownRemainingSec / stepDuration).toInt().coerceIn(1, 3)
+                countdownStep = step
+                countdownFraction = ((countdownRemainingSec % stepDuration) / stepDuration)
+                    .let { if (it == 0f) 1f else it }
+                if (step != lastPlayedCountdownStep) {
+                    lastPlayedCountdownStep = step
+                    if (soundEnabled) audio.playCountdownTick(step)
+                }
+            }
+            frameCounter++
+            return
+        }
 
         if (gameState != GameState.PLAYING) {
             frameCounter++
             return
         }
 
-        // Timers
         if (comboCount > 1) {
             comboTimerSec -= dt
             if (comboTimerSec <= 0f) {
@@ -257,6 +314,22 @@ class SnakeEngine(
         frameCounter++
     }
 
+    private fun beginCountdown() {
+        countdownRemainingSec = countdownDurationSec
+        countdownStep = 3
+        countdownFraction = 1f
+        lastPlayedCountdownStep = 3
+        gameState = GameState.COUNTDOWN
+        if (soundEnabled) audio.playCountdownTick(3)
+    }
+
+    private fun finishCountdown() {
+        countdownRemainingSec = 0f
+        countdownFraction = 0f
+        gameState = GameState.PLAYING
+        if (soundEnabled) audio.playCountdownTick(1)
+    }
+
     private fun currentTickDurationMs(): Float {
         val speedReduction = (foodEaten * 1.85f)
         var tick = (gameMode.baseTickMs - speedReduction).coerceAtLeast(gameMode.minTickMs)
@@ -281,7 +354,6 @@ class SnakeEngine(
         var nextX = head.x + direction.dx
         var nextY = head.y + direction.dy
 
-        // Wall handling
         val outOfBounds = nextX !in 0 until GRID_COLS || nextY !in 0 until GRID_ROWS
         if (outOfBounds) {
             if (gameMode.wrapWalls) {
@@ -298,7 +370,6 @@ class SnakeEngine(
 
         var nextHead = IntOffset(nextX, nextY)
 
-        // Portal check
         portals?.let { pair ->
             if (nextHead == pair.a) {
                 val exit = IntOffset(pair.b.x + direction.dx, pair.b.y + direction.dy)
@@ -315,7 +386,6 @@ class SnakeEngine(
             }
         }
 
-        // Magnet pull: move food 1 step closer if magnet active
         if (activeEffectType == PowerUpType.MAGNET && nextHead != food) {
             pullFoodToward(nextHead)
         }
@@ -346,7 +416,6 @@ class SnakeEngine(
             }
         }
 
-        // Advance snake
         val updatedSnake = ArrayList<IntOffset>(snake.size + 1)
         updatedSnake.add(nextHead)
         if (willEatFood) {
@@ -358,12 +427,10 @@ class SnakeEngine(
         }
         snake = updatedSnake
 
-        // Food pickup
         if (willEatFood) {
             handleFoodCollected(nextHead)
         }
 
-        // Power-up pickup
         spawnedPowerUp?.let { powerUp ->
             if (nextHead == powerUp.pos) {
                 handlePowerUpCollected(powerUp)
@@ -420,6 +487,7 @@ class SnakeEngine(
 
     private fun handleFoodCollected(cell: IntOffset) {
         foodEaten++
+        totalFoodEaten = storage.addFoodEaten(1)
         eatPulse = 1f
 
         comboCount = if (comboTimerSec > 0f) {
@@ -570,7 +638,7 @@ class SnakeEngine(
         }
     }
 
-    private fun resetBoard(toPlaying: Boolean) {
+    private fun resetBoard(targetState: GameState) {
         snake = initialSnake()
         prevSnake = snake
         direction = Direction.UP
@@ -604,7 +672,11 @@ class SnakeEngine(
         portals = if (gameMode.portalsEnabled) generatePortals() else null
         food = findFreeCell() ?: IntOffset(8, 5)
 
-        gameState = if (toPlaying) GameState.PLAYING else GameState.IDLE
+        if (targetState == GameState.COUNTDOWN) {
+            beginCountdown()
+        } else {
+            gameState = targetState
+        }
         frameCounter++
     }
 

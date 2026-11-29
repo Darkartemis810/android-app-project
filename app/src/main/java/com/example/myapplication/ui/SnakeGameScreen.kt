@@ -2,6 +2,7 @@ package com.example.myapplication.ui
 
 import android.graphics.Paint
 import android.graphics.Typeface
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -27,8 +28,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Surface
@@ -37,7 +40,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +56,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
@@ -59,13 +65,17 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.myapplication.BuildConfig
 import com.example.myapplication.game.ControlScheme
 import com.example.myapplication.game.Direction
 import com.example.myapplication.game.GRID_COLS
@@ -91,9 +101,11 @@ import kotlin.random.Random
 fun SnakeGameScreen() {
     val context = LocalContext.current
     val storage = remember(context) { GameStorage(context) }
-    val audio = remember { SnakeAudioEngine() }
+    val audio = remember(context) { SnakeAudioEngine(context) }
     val haptics = remember(context) { SnakeHapticManager(context) }
     val engine = remember(storage, audio, haptics) { SnakeEngine(storage, audio, haptics) }
+
+    var showInfoDialog by remember { mutableStateOf(false) }
 
     DisposableEffect(audio) {
         onDispose { audio.release() }
@@ -108,6 +120,15 @@ fun SnakeGameScreen() {
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Intercept system back during active/paused/game-over runs
+    BackHandler(enabled = showInfoDialog || engine.gameState != GameState.IDLE) {
+        if (showInfoDialog) {
+            showInfoDialog = false
+        } else {
+            engine.handleBackPress()
+        }
     }
 
     // Display-synced 60/120 FPS loop
@@ -127,7 +148,7 @@ fun SnakeGameScreen() {
     val bgColor by animateColorAsState(
         targetValue = skin.boardOuterBg,
         animationSpec = tween(350),
-        label = "bgColor"
+        label = "bgColor",
     )
 
     Column(
@@ -139,7 +160,15 @@ fun SnakeGameScreen() {
             .padding(horizontal = 10.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        TopHudBar(engine = engine)
+        TopHudBar(
+            engine = engine,
+            onOpenInfo = {
+                if (engine.gameState == GameState.PLAYING || engine.gameState == GameState.COUNTDOWN) {
+                    engine.pauseGame()
+                }
+                showInfoDialog = true
+            }
+        )
 
         Spacer(modifier = Modifier.height(6.dp))
 
@@ -147,12 +176,10 @@ fun SnakeGameScreen() {
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        // Live 60fps Combo + Active Effect progress bar
         LiveStatusProgressBar(engine = engine)
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // Main Game Arena
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -160,20 +187,31 @@ fun SnakeGameScreen() {
         ) {
             GameArenaCanvas(engine = engine)
 
-            if (engine.gameState != GameState.PLAYING) {
-                GameOverlay(engine = engine)
+            when (engine.gameState) {
+                GameState.COUNTDOWN -> CountdownOverlay(engine = engine)
+                GameState.IDLE, GameState.PAUSED, GameState.GAME_OVER -> GameOverlay(engine = engine)
+                GameState.PLAYING -> Unit
             }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Adaptive Bottom Controls
         BottomControlDock(engine = engine)
+    }
+
+    if (showInfoDialog) {
+        InfoAndStatsDialog(
+            engine = engine,
+            onDismiss = { showInfoDialog = false }
+        )
     }
 }
 
 @Composable
-private fun TopHudBar(engine: SnakeEngine) {
+private fun TopHudBar(
+    engine: SnakeEngine,
+    onOpenInfo: () -> Unit
+) {
     val skin = engine.selectedSkin
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -212,38 +250,186 @@ private fun TopHudBar(engine: SnakeEngine) {
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            HudCircleButton(
-                label = if (engine.soundEnabled) "🔊" else "🔇",
+            HudVectorButton(
+                description = "How to play and stats",
+                active = false,
+                accent = skin.headColor,
+                onClick = onOpenInfo
+            ) { tint ->
+                Canvas(modifier = Modifier.size(17.dp)) {
+                    drawCircle(
+                        color = tint,
+                        radius = size.minDimension * 0.44f,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    // 'i' dot & stem
+                    drawCircle(
+                        color = tint,
+                        radius = 1.3.dp.toPx(),
+                        center = Offset(size.width / 2f, size.height * 0.30f)
+                    )
+                    drawLine(
+                        color = tint,
+                        start = Offset(size.width / 2f, size.height * 0.44f),
+                        end = Offset(size.width / 2f, size.height * 0.72f),
+                        strokeWidth = 2.1.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+
+            HudVectorButton(
+                description = if (engine.soundEnabled) "Mute sound" else "Enable sound",
                 active = engine.soundEnabled,
                 accent = skin.headColor,
                 onClick = { engine.toggleSound() }
-            )
-            HudCircleButton(
-                label = if (engine.hapticEnabled) "📳" else "🔕",
+            ) { tint ->
+                Canvas(modifier = Modifier.size(17.dp)) {
+                    val w = size.width
+                    val h = size.height
+                    val speaker = Path().apply {
+                        moveTo(w * 0.14f, h * 0.38f)
+                        lineTo(w * 0.34f, h * 0.38f)
+                        lineTo(w * 0.56f, h * 0.20f)
+                        lineTo(w * 0.56f, h * 0.80f)
+                        lineTo(w * 0.34f, h * 0.62f)
+                        lineTo(w * 0.14f, h * 0.62f)
+                        close()
+                    }
+                    drawPath(speaker, color = tint)
+                    if (engine.soundEnabled) {
+                        drawArc(
+                            color = tint,
+                            startAngle = -45f,
+                            sweepAngle = 90f,
+                            useCenter = false,
+                            topLeft = Offset(w * 0.50f, h * 0.28f),
+                            size = Size(w * 0.30f, h * 0.44f),
+                            style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round)
+                        )
+                        drawArc(
+                            color = tint,
+                            startAngle = -50f,
+                            sweepAngle = 100f,
+                            useCenter = false,
+                            topLeft = Offset(w * 0.54f, h * 0.16f),
+                            size = Size(w * 0.42f, h * 0.68f),
+                            style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round)
+                        )
+                    } else {
+                        drawLine(
+                            color = Color(0xFFFF5C77),
+                            start = Offset(w * 0.68f, h * 0.34f),
+                            end = Offset(w * 0.92f, h * 0.66f),
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                        drawLine(
+                            color = Color(0xFFFF5C77),
+                            start = Offset(w * 0.92f, h * 0.34f),
+                            end = Offset(w * 0.68f, h * 0.66f),
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+            }
+
+            HudVectorButton(
+                description = if (engine.hapticEnabled) "Disable haptics" else "Enable haptics",
                 active = engine.hapticEnabled,
                 accent = skin.headColor,
                 onClick = { engine.toggleHaptic() }
-            )
-            HudCircleButton(
-                label = if (engine.gameState == GameState.PLAYING) "⏸" else "▶",
-                active = engine.gameState == GameState.PLAYING,
+            ) { tint ->
+                Canvas(modifier = Modifier.size(17.dp)) {
+                    val w = size.width
+                    val h = size.height
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(w * 0.30f, h * 0.14f),
+                        size = Size(w * 0.40f, h * 0.72f),
+                        cornerRadius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx()),
+                        style = Stroke(width = 1.8.dp.toPx())
+                    )
+                    if (engine.hapticEnabled) {
+                        drawLine(
+                            color = tint,
+                            start = Offset(w * 0.14f, h * 0.32f),
+                            end = Offset(w * 0.14f, h * 0.68f),
+                            strokeWidth = 1.8.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                        drawLine(
+                            color = tint,
+                            start = Offset(w * 0.86f, h * 0.32f),
+                            end = Offset(w * 0.86f, h * 0.68f),
+                            strokeWidth = 1.8.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                    } else {
+                        drawLine(
+                            color = Color(0xFFFF5C77),
+                            start = Offset(w * 0.18f, h * 0.22f),
+                            end = Offset(w * 0.82f, h * 0.78f),
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+            }
+
+            HudVectorButton(
+                description = if (engine.gameState == GameState.PLAYING) "Pause game" else "Play game",
+                active = engine.gameState == GameState.PLAYING || engine.gameState == GameState.COUNTDOWN,
                 accent = skin.headColor,
                 onClick = {
-                    if (engine.gameState == GameState.PLAYING) engine.pauseGame()
-                    else engine.startOrResume()
+                    if (engine.gameState == GameState.PLAYING || engine.gameState == GameState.COUNTDOWN) {
+                        engine.pauseGame()
+                    } else {
+                        engine.startOrResume()
+                    }
                 }
-            )
+            ) { tint ->
+                Canvas(modifier = Modifier.size(16.dp)) {
+                    val w = size.width
+                    val h = size.height
+                    if (engine.gameState == GameState.PLAYING || engine.gameState == GameState.COUNTDOWN) {
+                        drawRoundRect(
+                            color = tint,
+                            topLeft = Offset(w * 0.20f, h * 0.16f),
+                            size = Size(w * 0.22f, h * 0.68f),
+                            cornerRadius = CornerRadius(2f, 2f)
+                        )
+                        drawRoundRect(
+                            color = tint,
+                            topLeft = Offset(w * 0.58f, h * 0.16f),
+                            size = Size(w * 0.22f, h * 0.68f),
+                            cornerRadius = CornerRadius(2f, 2f)
+                        )
+                    } else {
+                        val tri = Path().apply {
+                            moveTo(w * 0.26f, h * 0.16f)
+                            lineTo(w * 0.84f, h * 0.50f)
+                            lineTo(w * 0.26f, h * 0.84f)
+                            close()
+                        }
+                        drawPath(tri, color = tint)
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun HudCircleButton(
-    label: String,
+private fun HudVectorButton(
+    description: String,
     active: Boolean,
     accent: Color,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    icon: @Composable (Color) -> Unit
 ) {
+    val tint = if (active) accent else Color(0xFFB3BFD9)
     Box(
         modifier = Modifier
             .size(36.dp)
@@ -251,13 +437,14 @@ private fun HudCircleButton(
             .background(Color(0xFF141926))
             .border(
                 width = 1.dp,
-                color = if (active) accent.copy(alpha = 0.45f) else Color(0xFF262D40),
+                color = if (active) accent.copy(alpha = 0.48f) else Color(0xFF262D40),
                 shape = CircleShape
             )
+            .semantics { contentDescription = description }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        Text(text = label, fontSize = 14.sp, color = Color.White)
+        icon(tint)
     }
 }
 
@@ -275,15 +462,13 @@ private fun ScoreAndComboStrip(engine: SnakeEngine) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Score card
         StatPillCard(
             modifier = Modifier.weight(1f),
             label = "SCORE",
-            value = "${engine.score}",
+            value = engine.score.toString(),
             valueColor = skin.headColor
         )
 
-        // Center Combo / Active PowerUp badge
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -306,13 +491,14 @@ private fun ScoreAndComboStrip(engine: SnakeEngine) {
             if (activeEffect != null) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = activeEffect.symbol,
-                        fontSize = 11.sp,
-                        color = activeEffect.color
+                        text = "${engine.activeEffectRemainingSec.toInt() + 1}s",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = activeEffect.color.copy(alpha = 0.85f)
                     )
                     Text(
                         text = activeEffect.label.uppercase(),
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = activeEffect.color
                     )
@@ -336,11 +522,10 @@ private fun ScoreAndComboStrip(engine: SnakeEngine) {
             }
         }
 
-        // Best score card
         StatPillCard(
             modifier = Modifier.weight(1f),
             label = "BEST",
-            value = "${engine.highScore}",
+            value = engine.highScore.toString(),
             valueColor = Color(0xFFFFD740)
         )
     }
@@ -387,7 +572,6 @@ private fun LiveStatusProgressBar(engine: SnakeEngine) {
             .clip(RoundedCornerShape(2.dp))
             .background(Color(0xFF151C2C))
     ) {
-        // Read frameCounter so only this 4dp Canvas redraws at 60/120fps
         val tick = engine.frameCounter
         if (tick < 0L) return@Canvas
 
@@ -434,7 +618,9 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
             .fillMaxSize()
             .clip(RoundedCornerShape(16.dp))
             .pointerInput(engine.gameState) {
-                if (engine.gameState != GameState.PLAYING) return@pointerInput
+                if (engine.gameState != GameState.PLAYING && engine.gameState != GameState.COUNTDOWN) {
+                    return@pointerInput
+                }
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     var anchor = down.position
@@ -461,7 +647,6 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
                 }
             }
     ) {
-        // Subscribe to 60/120fps frameCounter inside DrawScope only
         val frame = engine.frameCounter
         if (frame < 0L) return@Canvas
 
@@ -480,7 +665,6 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
         val ox = (size.width - boardW) / 2f + shakeX
         val oy = (size.height - boardH) / 2f + shakeY
 
-        // Arena backdrop
         drawRoundRect(
             color = skin.boardBg,
             topLeft = Offset(ox, oy),
@@ -488,7 +672,6 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
             cornerRadius = CornerRadius(tile * 0.6f, tile * 0.6f)
         )
 
-        // Subtle dot-matrix grid intersections
         val dotRadius = (tile * 0.055f).coerceAtLeast(1.2f)
         for (x in 1 until GRID_COLS) {
             val px = ox + x * tile
@@ -501,7 +684,6 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
             }
         }
 
-        // Neon arena border
         val borderColor = when {
             engine.hasShield -> PowerUpType.SHIELD.color
             engine.isBoosting -> skin.accentGlow
@@ -524,18 +706,15 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
             style = borderStyle
         )
 
-        // Hazards (Blitz mode)
         for (hazard in engine.hazards) {
             drawHazard(ox, oy, tile, hazard.x, hazard.y, engine.elapsedSec)
         }
 
-        // Linked Warp Portals
         engine.portals?.let { pair ->
             drawPortal(ox, oy, tile, pair.a.x, pair.a.y, pair.colorA, engine.elapsedSec)
             drawPortal(ox, oy, tile, pair.b.x, pair.b.y, pair.colorB, -engine.elapsedSec)
         }
 
-        // Food orb with pulse & magnet rings
         drawFoodOrb(
             ox = ox,
             oy = oy,
@@ -547,7 +726,6 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
             magnetActive = engine.activeEffectType == PowerUpType.MAGNET
         )
 
-        // Spawned power-up orb
         engine.spawnedPowerUp?.let { powerUp ->
             drawPowerUpOrb(
                 ox = ox,
@@ -561,7 +739,6 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
             )
         }
 
-        // Shockwaves
         for (sw in engine.shockwaves) {
             val alpha = (sw.life / sw.maxLife).coerceIn(0f, 1f)
             drawCircle(
@@ -572,7 +749,6 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
             )
         }
 
-        // Particles
         for (p in engine.particles) {
             val alpha = (p.life / p.maxLife).coerceIn(0f, 1f)
             drawCircle(
@@ -582,7 +758,6 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
             )
         }
 
-        // Connected Kinetic Snake (drawn tail -> head)
         drawKineticSnake(
             engine = engine,
             skin = skin,
@@ -592,7 +767,6 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
             path = snakePath
         )
 
-        // Floating Score / Status Text
         for (ft in engine.floatingTexts) {
             val alpha = (ft.life / ft.maxLife).coerceIn(0f, 1f)
             textPaint.color = ft.color.copy(alpha = alpha).toArgb()
@@ -602,6 +776,57 @@ private fun GameArenaCanvas(engine: SnakeEngine) {
                 ox + ft.x * tile,
                 oy + ft.y * tile,
                 textPaint
+            )
+        }
+    }
+}
+
+@Composable
+private fun CountdownOverlay(engine: SnakeEngine) {
+    val skin = engine.selectedSkin
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0x5505070E))
+            .clickable { engine.startOrResume(immediate = true) },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier.size(96.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val stroke = 5.dp.toPx()
+                    drawCircle(
+                        color = Color(0xFF1F283D),
+                        style = Stroke(width = stroke)
+                    )
+                    drawArc(
+                        color = skin.headColor,
+                        startAngle = -90f,
+                        sweepAngle = 360f * engine.countdownFraction,
+                        useCenter = false,
+                        style = Stroke(width = stroke, cap = StrokeCap.Round)
+                    )
+                }
+                Text(
+                    text = engine.countdownStep.toString(),
+                    color = Color.White,
+                    fontSize = 38.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+            Text(
+                text = "GET READY · SWIPE TO GO",
+                color = skin.headColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.1.sp
             )
         }
     }
@@ -755,7 +980,6 @@ private fun DrawScope.drawPowerUpOrb(
         center = center
     )
 
-    // Countdown ring
     drawArc(
         color = type.color,
         startAngle = -90f,
@@ -766,7 +990,6 @@ private fun DrawScope.drawPowerUpOrb(
         style = Stroke(width = tile * 0.10f, cap = StrokeCap.Round)
     )
 
-    // Crisp vector icon inside orb
     when (type) {
         PowerUpType.GOLDEN_STAR -> {
             val rOuter = tile * 0.28f * pulse
@@ -850,7 +1073,6 @@ private fun DrawScope.drawKineticSnake(
 
     val invulnBlink = engine.invulnTimerSec > 0f && ((engine.elapsedSec * 16f).toInt() % 2 == 0)
 
-    // Draw connected body from tail to head
     for (i in count - 1 downTo 1) {
         val frac = i.toFloat() / (count - 1).coerceAtLeast(1)
         val segColor = lerp(skin.bodyStartColor, skin.bodyEndColor, frac)
@@ -878,7 +1100,6 @@ private fun DrawScope.drawKineticSnake(
         }
     }
 
-    // Head glow + shield aura
     val headCenter = points[0]
     val headRadius = tile * (0.45f + 0.06f * engine.eatPulse)
     val headGlowColor = if (engine.hasShield) PowerUpType.SHIELD.color else skin.accentGlow
@@ -902,15 +1123,14 @@ private fun DrawScope.drawKineticSnake(
         )
     }
 
-    // Animated forked tongue when near food or periodically flicking
     val foodCenter = Offset(ox + (engine.food.x + 0.5f) * tile, oy + (engine.food.y + 0.5f) * tile)
     val distToFood = hypot(foodCenter.x - headCenter.x, foodCenter.y - headCenter.y)
     val flickWave = sin(engine.elapsedSec * 12f)
+    val dirX = engine.direction.dx.toFloat()
+    val dirY = engine.direction.dy.toFloat()
+    val perpX = -dirY
+
     if (distToFood < tile * 4.5f || flickWave > 0.72f) {
-        val dirX = engine.direction.dx.toFloat()
-        val dirY = engine.direction.dy.toFloat()
-        val perpX = -dirY
-        val perpY = dirX
         val extend = headRadius + tile * (0.24f + 0.12f * abs(flickWave))
         val tip = Offset(headCenter.x + dirX * extend, headCenter.y + dirY * extend)
         val base = Offset(headCenter.x + dirX * headRadius * 0.7f, headCenter.y + dirY * headRadius * 0.7f)
@@ -919,9 +1139,9 @@ private fun DrawScope.drawKineticSnake(
         path.moveTo(base.x, base.y)
         path.lineTo(tip.x, tip.y)
         path.moveTo(tip.x, tip.y)
-        path.lineTo(tip.x + (dirX * 0.12f + perpX * 0.12f) * tile, tip.y + (dirY * 0.12f + perpY * 0.12f) * tile)
+        path.lineTo(tip.x + (dirX * 0.12f + perpX * 0.12f) * tile, tip.y + (dirY * 0.12f + dirX * 0.12f) * tile)
         path.moveTo(tip.x, tip.y)
-        path.lineTo(tip.x + (dirX * 0.12f - perpX * 0.12f) * tile, tip.y + (dirY * 0.12f - perpY * 0.12f) * tile)
+        path.lineTo(tip.x + (dirX * 0.12f - perpX * 0.12f) * tile, tip.y + (dirY * 0.12f - dirX * 0.12f) * tile)
         drawPath(
             path = path,
             color = Color(0xFFFF3D71),
@@ -929,7 +1149,6 @@ private fun DrawScope.drawKineticSnake(
         )
     }
 
-    // Snake head
     val headColor = if (invulnBlink) Color.White else skin.headColor
     drawCircle(
         color = headColor,
@@ -937,21 +1156,15 @@ private fun DrawScope.drawKineticSnake(
         center = headCenter
     )
 
-    // Directional eyes tracking food
-    val dirX = engine.direction.dx.toFloat()
-    val dirY = engine.direction.dy.toFloat()
-    val perpX = -dirY
-    val perpY = dirX
-
     val eyeForward = headRadius * 0.34f
     val eyeSpread = headRadius * 0.48f
     val leftEye = Offset(
         headCenter.x + dirX * eyeForward + perpX * eyeSpread,
-        headCenter.y + dirY * eyeForward + perpY * eyeSpread
+        headCenter.y + dirY * eyeForward + dirX * eyeSpread
     )
     val rightEye = Offset(
         headCenter.x + dirX * eyeForward - perpX * eyeSpread,
-        headCenter.y + dirY * eyeForward - perpY * eyeSpread
+        headCenter.y + dirY * eyeForward - dirX * eyeSpread
     )
 
     val lookDist = distToFood.coerceAtLeast(1f)
@@ -985,7 +1198,6 @@ private fun BottomControlDock(engine: SnakeEngine) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            // Left: Quick mode/control switcher & Turbo Boost
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -994,7 +1206,7 @@ private fun BottomControlDock(engine: SnakeEngine) {
                     isBoosting = engine.isBoosting,
                     accent = skin.accentGlow,
                     onBoostChange = { engine.setBoost(it) },
-                    modifier = Modifier.width(108.dp)
+                    modifier = Modifier.width(124.dp)
                 )
                 ControlToggleChip(
                     current = engine.controlScheme,
@@ -1003,14 +1215,12 @@ private fun BottomControlDock(engine: SnakeEngine) {
                 )
             }
 
-            // Right: Instant press-down D-Pad
             InstantDPad(
                 accent = skin.headColor,
                 onDirectionDown = { engine.queueDirection(it) }
             )
         }
     } else {
-        // Sleek Swipe Dock: maximizes arena height!
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1041,21 +1251,28 @@ private fun HoldBoostButton(
     onBoostChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Box(
+    var pressed by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        targetValue = if (pressed || isBoosting) 0.97f else 1f,
+        animationSpec = tween(90),
+        label = "boostScale"
+    )
+    val active = pressed || isBoosting
+    Row(
         modifier = modifier
+            .scale(scale)
             .height(48.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(
-                if (isBoosting) accent.copy(alpha = 0.25f) else Color(0xFF141A29)
-            )
+            .background(if (active) accent.copy(alpha = 0.25f) else Color(0xFF141A29))
             .border(
-                width = if (isBoosting) 1.5.dp else 1.dp,
-                color = if (isBoosting) accent else Color(0xFF242E47),
+                width = if (active) 1.5.dp else 1.dp,
+                color = if (active) accent else Color(0xFF242E47),
                 shape = RoundedCornerShape(14.dp)
             )
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
+                    pressed = true
                     onBoostChange(true)
                     try {
                         while (true) {
@@ -1063,16 +1280,34 @@ private fun HoldBoostButton(
                             if (event.changes.none { it.pressed }) break
                         }
                     } finally {
+                        pressed = false
                         onBoostChange(false)
                     }
                 }
-            },
-        contentAlignment = Alignment.Center
+            }
+            .padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
     ) {
+        Canvas(modifier = Modifier.size(15.dp)) {
+            val w = size.width
+            val h = size.height
+            val bolt = Path().apply {
+                moveTo(w * 0.58f, h * 0.06f)
+                lineTo(w * 0.16f, h * 0.56f)
+                lineTo(w * 0.48f, h * 0.56f)
+                lineTo(w * 0.40f, h * 0.94f)
+                lineTo(w * 0.84f, h * 0.42f)
+                lineTo(w * 0.52f, h * 0.42f)
+                close()
+            }
+            drawPath(bolt, color = if (active) accent else Color(0xFFC8D3ED))
+        }
+        Spacer(modifier = Modifier.width(6.dp))
         Text(
-            text = if (isBoosting) "⚡ BOOSTING 1.5x" else "⚡ HOLD BOOST",
-            color = if (isBoosting) accent else Color(0xFFC8D3ED),
-            fontSize = 13.sp,
+            text = if (isBoosting) "BOOST 1.5x" else "HOLD BOOST",
+            color = if (active) accent else Color(0xFFC8D3ED),
+            fontSize = 12.sp,
             fontWeight = FontWeight.ExtraBold,
             letterSpacing = 0.7.sp
         )
@@ -1085,7 +1320,7 @@ private fun ControlToggleChip(
     accent: Color,
     onClick: () -> Unit
 ) {
-    Box(
+    Row(
         modifier = Modifier
             .height(48.dp)
             .clip(RoundedCornerShape(14.dp))
@@ -1093,10 +1328,49 @@ private fun ControlToggleChip(
             .border(1.dp, Color(0xFF242E47), RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp),
-        contentAlignment = Alignment.Center
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
     ) {
+        Canvas(modifier = Modifier.size(15.dp)) {
+            val w = size.width
+            val h = size.height
+            if (current == ControlScheme.SWIPE) {
+                // D-Pad plus icon
+                drawRoundRect(
+                    color = accent,
+                    topLeft = Offset(w * 0.36f, h * 0.08f),
+                    size = Size(w * 0.28f, h * 0.84f),
+                    cornerRadius = CornerRadius(2f, 2f)
+                )
+                drawRoundRect(
+                    color = accent,
+                    topLeft = Offset(w * 0.08f, h * 0.36f),
+                    size = Size(w * 0.84f, h * 0.28f),
+                    cornerRadius = CornerRadius(2f, 2f)
+                )
+            } else {
+                // Swipe horizontal arrows
+                drawLine(
+                    color = accent,
+                    start = Offset(w * 0.14f, h * 0.50f),
+                    end = Offset(w * 0.86f, h * 0.50f),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                val arrow = Path().apply {
+                    moveTo(w * 0.64f, h * 0.26f)
+                    lineTo(w * 0.88f, h * 0.50f)
+                    lineTo(w * 0.64f, h * 0.74f)
+                }
+                drawPath(
+                    arrow,
+                    color = accent,
+                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+            }
+        }
         Text(
-            text = if (current == ControlScheme.SWIPE) "🎮 D-PAD" else "👆 SWIPE",
+            text = if (current == ControlScheme.SWIPE) "D-PAD" else "SWIPE",
             color = accent,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold
@@ -1112,7 +1386,7 @@ private fun InstantDPad(
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         DPadKey(symbol = "▲", accent = accent) { onDirectionDown(Direction.UP) }
         Row(
-            horizontalArrangement = Arrangement.spacedBy(32.dp),
+            horizontalArrangement = Arrangement.spacedBy(34.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             DPadKey(symbol = "◀", accent = accent) { onDirectionDown(Direction.LEFT) }
@@ -1128,22 +1402,47 @@ private fun DPadKey(
     accent: Color,
     onPressDown: () -> Unit
 ) {
+    var pressed by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.90f else 1f,
+        animationSpec = tween(70),
+        label = "dpadKeyScale"
+    )
     Box(
         modifier = Modifier
-            .size(46.dp)
+            .scale(scale)
+            .size(48.dp)
             .clip(CircleShape)
-            .background(Color(0xFF161D2E))
-            .border(1.dp, accent.copy(alpha = 0.35f), CircleShape)
+            .background(if (pressed) accent.copy(alpha = 0.25f) else Color(0xFF161D2E))
+            .border(
+                width = if (pressed) 1.5.dp else 1.dp,
+                color = if (pressed) accent else accent.copy(alpha = 0.35f),
+                shape = CircleShape
+            )
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
+                    pressed = true
                     onPressDown()
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.none { it.pressed }) break
+                        }
+                    } finally {
+                        pressed = false
+                    }
                 }
             },
         contentAlignment = Alignment.Center
     ) {
-        Text(text = symbol, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text(
+            text = symbol,
+            color = if (pressed) accent else Color.White,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold
+        )
     }
 }
 
@@ -1203,10 +1502,11 @@ private fun GameOverlay(engine: SnakeEngine) {
                             )
                         ) {
                             Text(
-                                text = "★ NEW HIGH SCORE ★",
+                                text = "NEW HIGH SCORE",
                                 color = Color(0xFFFFD740),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.8.sp,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                             )
                         }
@@ -1225,13 +1525,13 @@ private fun GameOverlay(engine: SnakeEngine) {
                         StatPillCard(
                             modifier = Modifier.weight(1f),
                             label = "SCORE",
-                            value = "${engine.score}",
+                            value = engine.score.toString(),
                             valueColor = skin.headColor
                         )
                         StatPillCard(
                             modifier = Modifier.weight(1f),
                             label = "FOOD",
-                            value = "${engine.foodEaten}",
+                            value = engine.foodEaten.toString(),
                             valueColor = Color.White
                         )
                         StatPillCard(
@@ -1242,16 +1542,13 @@ private fun GameOverlay(engine: SnakeEngine) {
                         )
                     }
                 }
-                GameState.PLAYING -> Unit
+                GameState.PLAYING, GameState.COUNTDOWN -> Unit
             }
 
-            // Mode selector
             ModeSelectorRow(engine = engine)
 
-            // Skin selector
             SkinSelectorRow(engine = engine)
 
-            // Primary CTA
             Button(
                 onClick = { engine.startOrResume() },
                 colors = ButtonDefaults.buttonColors(
@@ -1267,7 +1564,7 @@ private fun GameOverlay(engine: SnakeEngine) {
                         GameState.IDLE -> "PLAY NOW"
                         GameState.PAUSED -> "RESUME"
                         GameState.GAME_OVER -> "PLAY AGAIN"
-                        GameState.PLAYING -> ""
+                        GameState.PLAYING, GameState.COUNTDOWN -> ""
                     },
                     fontSize = 16.sp,
                     fontWeight = FontWeight.ExtraBold,
@@ -1364,9 +1661,13 @@ private fun SkinSelectorRow(engine: SnakeEngine) {
                     .clickable { engine.selectSkin(skin) }
                     .padding(horizontal = 12.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
-                Text(text = skin.badge, fontSize = 13.sp)
+                Canvas(modifier = Modifier.size(12.dp)) {
+                    drawCircle(
+                        brush = Brush.linearGradient(listOf(skin.headColor, skin.bodyEndColor))
+                    )
+                }
                 Text(
                     text = skin.name,
                     color = if (selected) skin.headColor else Color(0xFFB3BFD9),
@@ -1374,6 +1675,156 @@ private fun SkinSelectorRow(engine: SnakeEngine) {
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun InfoAndStatsDialog(
+    engine: SnakeEngine,
+    onDismiss: () -> Unit
+) {
+    val skin = engine.selectedSkin
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(Color(0xFF0E1422))
+                .border(1.dp, skin.headColor.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
+                .padding(18.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "HOW TO PLAY & STATS",
+                color = Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 1.sp
+            )
+
+            // Lifetime Stats
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatPillCard(
+                    modifier = Modifier.weight(1f),
+                    label = "RUNS",
+                    value = engine.gamesPlayed.toString(),
+                    valueColor = Color.White
+                )
+                StatPillCard(
+                    modifier = Modifier.weight(1f),
+                    label = "TOTAL FOOD",
+                    value = engine.totalFoodEaten.toString(),
+                    valueColor = skin.headColor
+                )
+                StatPillCard(
+                    modifier = Modifier.weight(1f),
+                    label = "BEST COMBO",
+                    value = "x${engine.bestComboAllTime}",
+                    valueColor = Color(0xFFFFD740)
+                )
+            }
+
+            // Legend items
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LegendRow(
+                    title = "Swipe or Instant D-Pad",
+                    detail = "Swipe smoothly without lifting your finger, or switch to D-Pad.",
+                    accent = skin.headColor
+                )
+                LegendRow(
+                    title = "Hold Boost (1.5x)",
+                    detail = "Hold Boost for turbo speed and 1.5x points per food orb.",
+                    accent = skin.accentGlow
+                )
+                LegendRow(
+                    title = "Warp Portals",
+                    detail = "Enter a glowing cyan/pink portal ring to warp across the arena.",
+                    accent = Color(0xFF00E5FF)
+                )
+                LegendRow(
+                    title = "Star Orb (+35 / +60)",
+                    detail = "Awards bonus points and refreshes your combo multiplier window.",
+                    accent = PowerUpType.GOLDEN_STAR.color
+                )
+                LegendRow(
+                    title = "Shield Orb (10s)",
+                    detail = "Absorbs one fatal wall, hazard, or self collision.",
+                    accent = PowerUpType.SHIELD.color
+                )
+                LegendRow(
+                    title = "Slow-Mo & Magnet Orbs",
+                    detail = "Slows down tick speed or pulls nearby food toward your snake.",
+                    accent = PowerUpType.MAGNET.color
+                )
+            }
+
+            // Offline privacy notice
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF141B2D))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    text = "Snake Game Final v${BuildConfig.VERSION_NAME}\n100% offline · No ads · No analytics or personal data collected.",
+                    color = Color(0xFF8FA0C4),
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+            }
+
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = skin.headColor,
+                    contentColor = Color(0xFF060911)
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("CLOSE", fontWeight = FontWeight.ExtraBold, letterSpacing = 0.8.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LegendRow(
+    title: String,
+    detail: String,
+    accent: Color
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 4.dp)
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(accent)
+        )
+        Column {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = detail,
+                color = Color(0xFF96A5C7),
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
         }
     }
 }

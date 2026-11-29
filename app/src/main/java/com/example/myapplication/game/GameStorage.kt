@@ -8,6 +8,10 @@ interface GamePreferences {
     fun saveHighScore(mode: GameMode, score: Int)
     fun getBestCombo(): Int
     fun saveBestCombo(combo: Int)
+    fun getGamesPlayed(): Int
+    fun incrementGamesPlayed(): Int
+    fun getTotalFoodEaten(): Int
+    fun addFoodEaten(delta: Int): Int
     fun getSelectedSkinId(): String
     fun saveSelectedSkinId(skinId: String)
     fun getSelectedMode(): GameMode
@@ -38,6 +42,24 @@ class GameStorage(context: Context) : GamePreferences {
         if (combo > getBestCombo()) {
             prefs.edit().putInt("best_combo", combo).apply()
         }
+    }
+
+    override fun getGamesPlayed(): Int =
+        prefs.getInt("games_played", 0)
+
+    override fun incrementGamesPlayed(): Int {
+        val next = getGamesPlayed() + 1
+        prefs.edit().putInt("games_played", next).apply()
+        return next
+    }
+
+    override fun getTotalFoodEaten(): Int =
+        prefs.getInt("total_food_eaten", 0)
+
+    override fun addFoodEaten(delta: Int): Int {
+        val next = getTotalFoodEaten() + delta
+        prefs.edit().putInt("total_food_eaten", next).apply()
+        return next
     }
 
     override fun getSelectedSkinId(): String =
